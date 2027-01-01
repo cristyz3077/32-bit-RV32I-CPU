@@ -6,6 +6,7 @@ module l2_cache
 (
     input logic clk,
     input logic reset,
+    input logic prefetch_enable, // Enable next-stride speculation
 
     // Shared L1 request port
     input logic l1_req_valid, // An L1 cache has a request
@@ -33,6 +34,35 @@ module l2_cache
     input logic mem_resp_error // Error on a read or write-back
 );
 
+    // Only accepted, aligned L1D reads train the predictor
+    logic demand_observed;
+    logic prefetch_valid;
+    logic prefetch_ready;
+    logic [ADDR_WIDTH-1:0] prefetch_addr;
+    logic prefetch_push;
+    line_req_t prefetch_req;
+
+    assign demand_observed = !reset && l1_req_valid && l1_req_ready &&
+        !l1_req.write && l1_req.source == SOURCE_DCACHE &&
+        l1_req.address[OFFSET_BITS-1:0] == '0;
+
+    stride_prefetcher prefetcher (
+        .clk(clk),
+        .reset(reset),
+        .enable(prefetch_enable && MSHR_COUNT > 1),
+        .demand_valid(demand_observed),
+        .demand_addr(l1_req.address),
+        .prefetch_valid(prefetch_valid),
+        .prefetch_ready(prefetch_ready),
+        .prefetch_addr(prefetch_addr)
+    );
+
+    always_comb begin
+        prefetch_req = '0;
+        prefetch_req.address = prefetch_addr;
+        prefetch_req.source = SOURCE_DCACHE;
+    end
+
     // Cache storage
     logic [LINE_BITS-1:0] data_array [0:L2_SETS-1][0:L2_WAYS-1]; // 256 bits per line
     logic [L2_TAG_BITS-1:0] tag_array [0:L2_SETS-1][0:L2_WAYS-1]; // 19-bit tag per line
@@ -47,9 +77,11 @@ module l2_cache
     // Pipeline registers
     line_req_t pending_req; // Request waiting for lookup
     logic pending_valid;
+    logic pending_prefetch;
 
     line_req_t lookup_req; // Request currently being processed
     logic lookup_valid;
+    logic lookup_prefetch;
     logic lookup_fresh; // Cache information is up to date
 
     logic [L2_INDEX_BITS-1:0] lookup_index;
@@ -182,8 +214,14 @@ logic matching_mshr_found; // Block is already being fetched or processed
 logic [MSHR_INDEX_BITS-1:0] matching_mshr;
 
 logic victim_pending; // Requested block is undergoing write-back
+logic spare_mshr_found; // Keep one entry available for demand
+logic speculative_mshr_active;
 
 always_comb begin
+    int free_count;
+
+    free_count = 0;
+    speculative_mshr_active = 1'b0;
     free_mshr_found = 1'b0;
     free_mshr = '0;
 
@@ -193,6 +231,13 @@ always_comb begin
     victim_pending = 1'b0;
 
     for (int i = 0; i < MSHR_COUNT; i++) begin
+
+        if (!mshrs[i].valid) begin
+            free_count++;
+        end
+        else if (mshrs[i].request_count == 0) begin
+            speculative_mshr_active = 1'b1;
+        end
 
         // Find an unused MSHR
         if (!mshrs[i].valid && !free_mshr_found) begin
@@ -218,6 +263,8 @@ always_comb begin
             victim_pending = 1'b1;
         end
     end
+
+    spare_mshr_found = free_count >= 2;
 end
 
 logic merge_allowed; // Existing MSHR can accept another request
@@ -242,12 +289,14 @@ always_comb begin
 end
 
 logic mem_candidate_found; // MSHR has a request to send
+logic mem_candidate_demand; // Demand takes priority until a grant is registered
 logic [MSHR_INDEX_BITS-1:0] mem_candidate;
 logic [MSHR_INDEX_BITS-1:0] mem_arb_start; // Round-robin starting point
 logic [MSHR_INDEX_BITS-1:0] mem_issue_mshr; // Selected MSHR
 
 always_comb begin
     mem_candidate_found = 1'b0;
+    mem_candidate_demand = 1'b0;
     mem_candidate = '0;
 
     for (int i = 0; i < MSHR_COUNT; i++) begin
@@ -259,12 +308,15 @@ always_comb begin
             idx = idx - MSHR_COUNT; // Wrap around
         end
 
-        if (!mem_candidate_found && mshrs[idx].valid) begin
-            if (mshrs[idx].state == MSHR_WRITEBACK ||
-                mshrs[idx].state == MSHR_REFILL) begin
+        if (mshrs[idx].valid &&
+            (mshrs[idx].state == MSHR_WRITEBACK ||
+             mshrs[idx].state == MSHR_REFILL)) begin
+            if (!mem_candidate_found ||
+                (!mem_candidate_demand && mshrs[idx].request_count != 0)) begin
 
                 mem_candidate_found = 1'b1;
                 mem_candidate = MSHR_INDEX_BITS'(idx);
+                mem_candidate_demand = mshrs[idx].request_count != 0;
             end
         end
     end
@@ -377,7 +429,8 @@ typedef enum logic [2:0] {
     LOOKUP_HIT,
     LOOKUP_MERGE,
     LOOKUP_WRITE_MISS,
-    LOOKUP_ALLOCATE
+    LOOKUP_ALLOCATE,
+    LOOKUP_PREFETCH_DROP
 } lookup_action_t;
 
 lookup_action_t lookup_action;
@@ -389,7 +442,20 @@ always_comb begin
         !mem_resp_fire &&
         !(complete_found && resp_available)) begin
 
-        if (lookup_req.address[4:0] != 0) begin
+        if (lookup_prefetch) begin
+            // Speculation never waits for a resource or displaces dirty data
+            if (!prefetch_enable || l1_req_valid || lookup_req.address[4:0] != 0 ||
+                cache_hit || matching_mshr_found || victim_pending ||
+                !victim_found || !spare_mshr_found || speculative_mshr_active ||
+                (lookup_way_valid[victim_way] && lookup_dirty[victim_way])) begin
+                lookup_action = LOOKUP_PREFETCH_DROP;
+            end
+            else begin
+                lookup_action = LOOKUP_ALLOCATE;
+            end
+        end
+
+        else if (lookup_req.address[4:0] != 0) begin
             if (resp_available) begin
                 lookup_action = LOOKUP_ERROR;
             end
@@ -437,7 +503,9 @@ logic lookup_array_write; // Current action modifies cache storage
 
 logic [L2_INDEX_BITS-1:0] lookup_read_index;
 
-assign lookup_pop = lookup_action != LOOKUP_NONE;
+// An arriving demand can displace speculation even during a lookup retry
+assign lookup_pop = lookup_action != LOOKUP_NONE ||
+    (lookup_valid && lookup_prefetch && (!prefetch_enable || l1_req_valid));
 
 assign lookup_array_write =
     (lookup_action == LOOKUP_HIT && lookup_req.write) ||
@@ -445,11 +513,13 @@ assign lookup_array_write =
     (lookup_action == LOOKUP_ALLOCATE);
 
 assign lookup_load = pending_valid &&
+    (!pending_prefetch || (prefetch_enable && !l1_req_valid)) &&
     (!lookup_valid || lookup_pop) &&
     !mem_resp_fire &&
     !lookup_array_write;
 
 assign lookup_retry = lookup_valid &&
+    !lookup_pop &&
     !lookup_fresh &&
     !mem_resp_fire;
 
@@ -457,14 +527,22 @@ assign lookup_read_index = lookup_retry ?
     lookup_index : pending_req.address[12:5];
 
 assign l1_req_ready = !reset &&
-    (!pending_valid || lookup_load);
+    (!pending_valid || pending_prefetch || lookup_load);
+
+// Drain disabled predictions and use idle input slots for speculation
+assign prefetch_ready = !reset &&
+    (!prefetch_enable || (!l1_req_valid && (!pending_valid || lookup_load)));
+
+assign prefetch_push = prefetch_valid && prefetch_ready && prefetch_enable;
 
 always_ff @(posedge clk) begin
     if (reset) begin
         pending_req <= '0;
         pending_valid <= 1'b0;
+        pending_prefetch <= 1'b0;
         lookup_req <= '0;
         lookup_valid <= 1'b0;
+        lookup_prefetch <= 1'b0;
         lookup_fresh <= 1'b0;
     end
     else begin
@@ -473,12 +551,23 @@ always_ff @(posedge clk) begin
         if (lookup_load) begin
             pending_valid <= 1'b0;
             lookup_req <= pending_req;
+            lookup_prefetch <= pending_prefetch;
         end
 
         // Accept another incoming L1 request
         if (l1_req_valid && l1_req_ready) begin
             pending_req <= l1_req;
             pending_valid <= 1'b1;
+            pending_prefetch <= 1'b0;
+        end
+        else if (prefetch_push) begin
+            pending_req <= prefetch_req;
+            pending_valid <= 1'b1;
+            pending_prefetch <= 1'b1;
+        end
+        else if (!prefetch_enable && pending_prefetch) begin
+            pending_valid <= 1'b0;
+            pending_prefetch <= 1'b0;
         end
 
         // Current request has been processed
@@ -519,8 +608,10 @@ always_comb begin
 
     new_mshr.valid = 1'b1;
     new_mshr.block_addr = lookup_block_addr;
-    new_mshr.requests[0] = lookup_req; // Original L1 request
-    new_mshr.request_count = 1;
+    if (!lookup_prefetch) begin
+        new_mshr.requests[0] = lookup_req; // Original L1 request
+        new_mshr.request_count = 1;
+    end // A prefetch starts with zero waiting requests
     new_mshr.mem_id = REQ_ID_WIDTH'(free_mshr);
 
     new_mshr.victim_way = victim_way;
@@ -663,7 +754,12 @@ always_ff @(posedge clk) begin
                 end
 
                 completion_error[mem_match_mshr] <= mem_resp_error;
-                mshrs[mem_match_mshr].state <= MSHR_COMPLETE;
+                if (mshrs[mem_match_mshr].request_count == 0) begin
+                    mshrs[mem_match_mshr] <= '0; // No L1 response for a pure prefetch
+                end
+                else begin
+                    mshrs[mem_match_mshr].state <= MSHR_COMPLETE;
+                end
             end
         end
 
@@ -696,6 +792,9 @@ always_ff @(posedge clk) begin
 
         else begin
             case (lookup_action)
+                LOOKUP_PREFETCH_DROP: begin
+                    // Discard prediction without responding to L1
+                end
 
                 LOOKUP_ERROR: begin
                     l1_resp_valid <= 1'b1;

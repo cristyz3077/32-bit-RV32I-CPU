@@ -8,6 +8,7 @@ module l2_cache_tb
 
 logic clk;
 logic reset;
+logic prefetch_enable;
 
 logic l1_req_valid;
 logic l1_req_ready;
@@ -84,6 +85,16 @@ integer seed;
 integer random_count;
 integer max_delay;
 logic random_mode;
+logic auto_memory;
+integer prefetch_allocations;
+integer prefetch_reads;
+integer demand_misses;
+integer memory_baseline;
+integer miss_baseline;
+integer prefetch_baseline;
+integer pure_count;
+integer priority_checks;
+integer successful_prefetches;
 logic measure;
 logic stall_mem;
 logic stall_l1;
@@ -108,6 +119,7 @@ end
 // Compare the registered grant with a separate circular priority scan
 always @(posedge clk) begin
     int chosen;
+    int speculative;
     int idx;
     key_t key;
     if (reset) begin
@@ -132,6 +144,29 @@ always @(posedge clk) begin
     end
     else begin
         cycle++;
+        if (dut.demand_observed !== (l1_req_valid && l1_req_ready &&
+            !l1_req.write && l1_req.source == SOURCE_DCACHE && l1_req.address[4:0] == 0)) begin
+            $fatal(1, "Incorrect prediction training event");
+        end
+        if (dut.lookup_action == dut.LOOKUP_ALLOCATE) begin
+            if (dut.lookup_prefetch) begin
+                int available;
+                available = 0;
+                for (int i = 0; i < MSHR_COUNT; i++) begin
+                    if (!dut.mshrs[i].valid) begin
+                        available++;
+                    end
+                end
+                if (available < 2 || !prefetch_enable || l1_req_valid ||
+                    dut.dirty_array[dut.lookup_index][dut.victim_way]) begin
+                    $fatal(1, "Illegal speculative allocation at %h", dut.lookup_req.address);
+                end
+                prefetch_allocations++;
+            end
+            else begin
+                demand_misses++;
+            end
+        end
         if (stuck_req && (!mem_req_valid ||
             {mem_req_id, mem_req_addr, mem_req_write, mem_req_data} !== held_req)) begin
             $fatal(1, "Memory request changed during stall");
@@ -193,13 +228,24 @@ always @(posedge clk) begin
 
         if (!mem_req_valid) begin
             chosen = -1;
+            speculative = -1;
             for (int i = 0; i < MSHR_COUNT; i++) begin
                 idx = (cursor + i) % MSHR_COUNT;
-                if (chosen < 0 && dut.mshrs[idx].valid &&
+                if (dut.mshrs[idx].valid &&
                     (dut.mshrs[idx].state == MSHR_WRITEBACK ||
                      dut.mshrs[idx].state == MSHR_REFILL)) begin
-                    chosen = idx;
+                    if (dut.mshrs[idx].request_count != 0) begin
+                        chosen = idx;
+                        break; // First demand in circular order wins
+                    end
+                    speculative = idx; // At most one pure prefetch
                 end
+            end
+            if (chosen < 0) begin
+                chosen = speculative;
+            end
+            else if (speculative >= 0) begin
+                priority_checks++;
             end
             if (chosen >= 0 && (!dut.mem_candidate_found || int'(dut.mem_candidate) != chosen)) begin
                 $fatal(1, "Wrong round-robin winner");
@@ -229,6 +275,9 @@ always @(posedge clk) begin
                     $fatal(1, "Unnecessary or misdirected refill %h", mem_req_addr);
                 end
                 reads++;
+                if (dut.mshrs[idx].request_count == 0) begin
+                    prefetch_reads++;
+                end
             end
             active[idx] = 1;
             address[idx] = mem_req_addr;
@@ -244,6 +293,9 @@ always @(posedge clk) begin
 
         if (mem_resp_valid && mem_resp_ready) begin
             idx = int'(mem_resp_id);
+            if (!mem_resp_error && dut.mshrs[idx].request_count == 0) begin
+                successful_prefetches++;
+            end
             if (idx >= MSHR_COUNT || !active[idx]) begin
                 $fatal(1, "Unknown memory response %0d", idx);
             end
@@ -261,13 +313,21 @@ end
 always @(negedge clk) begin
     bit [3:0] owners [0:L2_SETS-1];
     if (!reset) begin
+        pure_count = 0;
         for (int s = 0; s < L2_SETS; s++) begin
             owners[s] = '0;
         end
         for (int i = 0; i < MSHR_COUNT; i++) begin
             if (dut.mshrs[i].valid) begin
-                if (dut.mshrs[i].request_count == 0 ||
-                    int'(dut.mshrs[i].request_count) > L2_MSHR_TARGETS) begin
+                if (dut.mshrs[i].request_count == 0) begin
+                    pure_count++;
+                    if (pure_count > 1 || MSHR_COUNT == 1 ||
+                        dut.mshrs[i].victim_dirty ||
+                        (dut.mshrs[i].state != MSHR_REFILL && dut.mshrs[i].state != MSHR_WAIT_REFILL)) begin
+                        $fatal(1, "Illegal speculative MSHR");
+                    end
+                end
+                if (int'(dut.mshrs[i].request_count) > L2_MSHR_TARGETS) begin
                     $fatal(1, "Invalid merge count");
                 end
                 for (int j = 0; j < i; j++) begin
@@ -309,7 +369,7 @@ always @(negedge clk) begin
         if (mem_resp_valid && mem_resp_ready) begin
             mem_resp_valid = 0;
         end
-        if (random_mode && !mem_resp_valid) begin
+        if ((random_mode || auto_memory) && !mem_resp_valid) begin
             start = $urandom_range(MSHR_COUNT-1);
             for (int i = 0; i < MSHR_COUNT; i++) begin
                 idx = (start + i) % MSHR_COUNT;
@@ -331,6 +391,8 @@ endtask
 
 task automatic restart;
     reset = 1;
+    prefetch_enable = 0;
+    auto_memory = 0;
     stall_mem = 0;
     stall_l1 = 0;
     random_mode = 0;
@@ -375,7 +437,9 @@ task automatic send(
 endtask
 
 task automatic drain;
-    while (pending != 0 || in_flight != 0) begin
+    while (pending != 0 || in_flight != 0 || dut.pending_valid ||
+           dut.lookup_valid || dut.prefetch_valid || mem_req_valid ||
+           dut.speculative_mshr_active) begin
         tick();
     end
     repeat (3) begin
@@ -460,9 +524,421 @@ task automatic blocked(input int cycles);
     end
 endtask
 
+// Train on hits so the last access predicts exactly the selected block
+localparam logic [31:0] P = A + 1024;
+localparam logic [31:0] Q = P + 4096;
+integer off_misses;
+integer off_reads;
+
+task automatic warm(input logic [31:0] target, input int delta = 32);
+    for (int i = 3; i >= 1; i--) begin
+        logic [31:0] addr;
+        addr = target - i*delta;
+        send(addr, 0, '0, SOURCE_ICACHE);
+        find_transaction(addr, next_id_mem);
+        reply(next_id_mem);
+        drain();
+    end
+endtask
+
+task automatic predict(input logic [31:0] target, input int delta = 32);
+    prefetch_enable = 1;
+    for (int i = 3; i >= 1; i--) begin
+        send(target - i*delta);
+    end
+    repeat (9) begin
+        tick();
+    end
+endtask
+
+task automatic stream(input logic enabled);
+    restart();
+    prefetch_enable = enabled;
+    auto_memory = 1;
+    memory_baseline = reads + writes;
+    miss_baseline = demand_misses;
+    prefetch_baseline = prefetch_reads;
+    // End at the page boundary to avoid an unused trailing prediction
+    for (int i = 0; i < 32; i++) begin
+        send(32'h8000_0c00 + i*32);
+        drain();
+    end
+    auto_memory = 0;
+    $display("STREAM MSHRs=%0d enable=%b demand_misses=%0d prefetch_reads=%0d memory_requests=%0d",
+        MSHR_COUNT, enabled, demand_misses-miss_baseline,
+        prefetch_reads-prefetch_baseline, reads+writes-memory_baseline);
+    if (!enabled) begin
+        off_misses = demand_misses - miss_baseline;
+        off_reads = reads + writes - memory_baseline;
+        if (off_misses != 32 || off_reads != 32) begin
+            $fatal(1, "Cold stream baseline mismatch");
+        end
+    end
+    else if (reads+writes-memory_baseline != off_reads ||
+        demand_misses-miss_baseline != (MSHR_COUNT == 1 ? off_misses : 3)) begin
+        $fatal(1, "Unexpected stream result");
+    end
+endtask
+
+task automatic prefetch_tests;
+    int start_reads;
+    int start_writes;
+    int start_allocations;
+    int start_priority;
+    int start_installs;
+    int start_returned;
+    int start_accepted;
+    id_t spec_id;
+    id_t demand_id;
+
+    stream(0);
+    stream(1);
+    passed("Identical 32-line stream with speculation off and on");
+
+    restart();
+    prefetch_enable = 1;
+    send(P-96, 1, '1);
+    send(P-64, 1, '1);
+    send(P-32, 1, '1);
+    send(P-96, 0, '0, SOURCE_ICACHE);
+    send(P-64, 0, '0, SOURCE_ICACHE);
+    send(P-32, 0, '0, SOURCE_ICACHE);
+    send(P+1);
+    drain();
+    if (dut.prefetcher.valid_array[0]) begin
+        $fatal(1, "Non-demand training");
+    end
+    passed("Training excludes write-backs, I-cache reads and unaligned requests");
+
+    if (MSHR_COUNT > 1) begin
+        for (int direction = 0; direction < 2; direction++) begin
+            int delta;
+            delta = direction == 0 ? 32 : -64;
+            restart();
+            warm(P, delta);
+            start_reads = reads;
+            predict(P, delta);
+            find_transaction(P, spec_id);
+            if (pending != 0 || dut.mshrs[int'(spec_id)].request_count != 0 ||
+                int'(dut.prefetcher.last_line[0]) != int'((P-delta) >> 5)) begin
+                $fatal(1, "Prediction trained itself or created an L1 target");
+            end
+            reply(spec_id);
+            drain();
+            prefetch_enable = 0;
+            send(P);
+            drain();
+            if (reads != start_reads + 1) begin
+                $fatal(1, "Prefetched block missed");
+            end
+        end
+        passed("Forward and backward installation, subsequent demand hits");
+
+        restart();
+        warm(P);
+        stall_mem = 1;
+        tick();
+        predict(P);
+        if (!mem_req_valid || mem_req_addr != P) begin
+            $fatal(1, "Missing stalled prefetch");
+        end
+        spec_id = mem_req_id;
+        send(P, 0, '0, SOURCE_ICACHE);
+        repeat (6) begin
+            tick();
+        end
+        if (dut.mshrs[int'(spec_id)].request_count != 1 || !mem_req_valid) begin
+            $fatal(1, "Demand did not promote a stalled prefetch");
+        end
+        stall_mem = 0;
+        find_transaction(P, spec_id);
+        reply(spec_id);
+        passed("Merge before memory acceptance and stable stalled payload");
+
+        restart();
+        warm(P);
+        predict(P);
+        find_transaction(P, spec_id);
+        prefetch_enable = 0; // Drain this prediction without generating the next one
+        send(P, 0, '0, SOURCE_DCACHE, 1);
+        send(P, 0, '0, SOURCE_ICACHE, 1);
+        blocked(6);
+        if (dut.mshrs[int'(spec_id)].request_count != 2) begin
+            $fatal(1, "Missing demand targets");
+        end
+        reply(spec_id, 1);
+        drain();
+        prefetch_enable = 0;
+        cold(P);
+        passed("Merged error reported to both sources, retry refills");
+
+        restart();
+        warm(P);
+        predict(P);
+        find_transaction(P, spec_id);
+        reply(spec_id, 1);
+        drain();
+        prefetch_enable = 0;
+        cold(P);
+        passed("Pure refill error is silent and releases reservation");
+
+        restart();
+        warm(P);
+        cold(P);
+        start_allocations = prefetch_allocations;
+        predict(P);
+        drain();
+        if (prefetch_allocations != start_allocations) begin
+            $fatal(1, "Prefetched cached line");
+        end
+        restart();
+        warm(P);
+        send(P, 0, '0, SOURCE_ICACHE);
+        find_transaction(P, demand_id);
+        predict(P);
+        if (prefetch_allocations != start_allocations ||
+            dut.mshrs[int'(demand_id)].request_count != 1) begin
+            $fatal(1, "Duplicate prediction merged or allocated");
+        end
+        reply(demand_id);
+        passed("Cached and in-flight prediction filtering");
+
+        restart();
+        warm(P);
+        warm(Q);
+        predict(P);
+        find_transaction(P, spec_id);
+        start_allocations = prefetch_allocations;
+        predict(Q);
+        if (prefetch_allocations != start_allocations) begin
+            $fatal(1, "Second speculative MSHR");
+        end
+        send(P, 0, '0, SOURCE_ICACHE);
+        blocked(5);
+        // Q is still eligible once the first prefetch becomes a demand
+        predict(Q);
+        find_transaction(Q, demand_id);
+        reply(demand_id);
+        reply(spec_id);
+        passed("One pure MSHR, promotion after acceptance and out-of-order returns");
+
+        restart();
+        for (int i = 0; i < 4; i++) begin
+            send(A + i*8192, 1, ~pattern(A + i*8192));
+            drain();
+        end
+        warm(E, -32); // Uncached tag competing with four dirty ways
+        start_writes = writes;
+        predict(E, -32);
+        drain();
+        if (writes != start_writes) begin
+            $fatal(1, "Speculation forced a dirty eviction");
+        end
+        send(A);
+        passed("Dirty PLRU victim protected");
+
+        fill_set(1);
+        warm(A, -32);
+        send(E, 0, '0, SOURCE_ICACHE);
+        find_transaction(A, ids[0], 1);
+        start_allocations = prefetch_allocations;
+        predict(A, -32);
+        if (prefetch_allocations != start_allocations) begin
+            $fatal(1, "Speculated on pending write-back");
+        end
+        reply(ids[0]);
+        find_transaction(E, ids[0]);
+        reply(ids[0]);
+        passed("Dirty write-back address filtered");
+
+        restart();
+        warm(P);
+        prefetch_enable = 1;
+        send(P-96);
+        send(P-64);
+        send(P-32);
+        tick();
+        prefetch_enable = 0;
+        drain();
+        prefetch_enable = 1;
+        repeat (6) begin
+            tick();
+        end
+        drain();
+        passed("Disabled pipeline discards queued prediction");
+
+        restart();
+        warm(P);
+        stall_mem = 1;
+        tick();
+        predict(P);
+        prefetch_enable = 0;
+        send(P-32);
+        repeat (8) begin
+            tick();
+        end
+        if (!mem_req_valid || pending != 0) begin
+            $fatal(1, "Disabled prefetch broke handshake or blocked demand hit");
+        end
+        stall_mem = 0;
+        find_transaction(P, spec_id);
+        reply(spec_id);
+        passed("Disable drains issued speculation while demand hits proceed");
+
+        restart();
+        warm(P);
+        prefetch_enable = 1;
+        send(P-96);
+        send(P-64);
+        send(P-32);
+        tick();
+        send(P, 0, '0, SOURCE_ICACHE);
+        find_transaction(P, demand_id);
+        if (dut.mshrs[int'(demand_id)].request_count != 1) begin
+            $fatal(1, "Demand lost priority over queued speculation");
+        end
+        reply(demand_id);
+        passed("Demand replaces pending prediction");
+
+        restart();
+        warm(P);
+        send(X, 0, '0, SOURCE_ICACHE);
+        find_transaction(X, demand_id);
+        prefetch_enable = 1;
+        send(P-96);
+        send(P-64);
+        send(P-32);
+        while (!dut.lookup_valid || !dut.lookup_prefetch) begin
+            tick();
+        end
+        reply(demand_id); // Concurrent refill invalidates the speculative lookup
+        if (dut.lookup_fresh) begin
+            $fatal(1, "Lookup did not observe the storage conflict");
+        end
+        start_allocations = prefetch_allocations;
+        send(P, 0, '0, SOURCE_ICACHE);
+        find_transaction(P, demand_id);
+        if (prefetch_allocations != start_allocations) begin
+            $fatal(1, "Displaced prediction reappeared on retry");
+        end
+        reply(demand_id);
+        passed("Demand cancels stale speculative lookup during refill retry");
+
+        restart();
+        warm(P);
+        predict(P);
+        find_transaction(P, spec_id);
+        restart();
+        blocked(5);
+        cold(P);
+        passed("Reset with speculative transaction outstanding");
+    end
+
+    if (MSHR_COUNT >= 8) begin
+        restart();
+        warm(P);
+        for (int i = 0; i < 7; i++) begin
+            send(X + i*32, 0, '0, SOURCE_ICACHE);
+            find_transaction(X + i*32, ids[i]);
+        end
+        start_allocations = prefetch_allocations;
+        predict(P);
+        if (prefetch_allocations != start_allocations) begin
+            $fatal(1, "Last MSHR consumed by prediction");
+        end
+        send(P, 0, '0, SOURCE_ICACHE);
+        find_transaction(P, ids[7]);
+        for (int i = 7; i >= 0; i--) begin
+            reply(ids[i]);
+        end
+        passed("Last free MSHR reserved for demand");
+
+        restart();
+        warm(A, -32);
+        for (int i = 0; i < 4; i++) begin
+            send(B + i*8192, 0, '0, SOURCE_ICACHE);
+            find_transaction(B + i*8192, ids[i]);
+        end
+        predict(A, -32);
+        send(B + 32, 0, '0, SOURCE_ICACHE);
+        find_transaction(B + 32, ids[4]);
+        for (int i = 4; i >= 0; i--) begin
+            reply(ids[i]);
+        end
+        passed("Fully reserved set drops speculation and unrelated demand progresses");
+
+        restart();
+        warm(P);
+        stall_mem = 1;
+        tick();
+        send(X, 0, '0, SOURCE_ICACHE);
+        predict(P);
+        send(X + 32, 0, '0, SOURCE_ICACHE);
+        repeat (6) begin
+            tick();
+        end
+        start_priority = priority_checks;
+        stall_mem = 0;
+        find_transaction(X, ids[0]);
+        while (in_flight < 2) begin
+            tick();
+        end
+        if (priority_checks == start_priority) begin
+            $fatal(1, "Demand did not bypass earlier speculative candidate");
+        end
+        find_transaction(X + 32, ids[1]);
+        find_transaction(P, ids[2]);
+        reply(ids[2]);
+        reply(ids[0]);
+        reply(ids[1]);
+        passed("Demand memory priority with an older speculative candidate");
+    end
+
+    restart();
+    prefetch_enable = 1;
+    random_mode = 1;
+    start_reads = prefetch_reads;
+    start_installs = successful_prefetches;
+    start_accepted = accepted;
+    start_returned = returned;
+    for (int i = 0; i < random_count; i++) begin
+        logic [31:0] addr;
+        int delta;
+        int length;
+        length = $urandom_range(7, 3);
+        delta = $urandom_range(1) == 0 ? 32 : -32;
+        addr = 32'h8000_0400 + $urandom_range(11)*8192 + $urandom_range(3)*512;
+        if ($urandom_range(4) == 0) begin
+            drain();
+            send(addr, 1, pattern($urandom));
+        end
+        for (int j = 0; j < length; j++) begin
+            send(addr + j*delta);
+            repeat ($urandom_range(5)) begin
+                tick();
+            end
+        end
+        if ($urandom_range(5) == 0) begin
+            prefetch_enable = !prefetch_enable;
+        end
+    end
+    drain();
+    random_mode = 0;
+    if (accepted-start_accepted != returned-start_returned ||
+        (MSHR_COUNT == 1 && prefetch_allocations != 0) ||
+        (MSHR_COUNT > 1 && random_count >= 100 && prefetch_reads == start_reads)) begin
+        $fatal(1, "Integrated traffic coverage or accounting failure");
+    end
+    $display("STRESS demands=%0d speculative_reads=%0d pure_installs=%0d",
+        accepted-start_accepted, prefetch_reads-start_reads, successful_prefetches-start_installs);
+    passed("Random stride bursts, writes, response delays, stalls and enable toggles");
+endtask
+
+
 initial begin
     clk = 0;
     reset = 1;
+    prefetch_enable = 0;
     l1_req_valid = 0;
     l1_req = '0;
     mem_resp_valid = 0;
@@ -720,11 +1196,19 @@ initial begin
     passed("Random reads, writes, stalls and delayed memory returns");
 
     if (accepted != returned + flushed || reads + writes != replies + cancelled ||
-        flushed != 1 || cancelled != 1 || peak != MSHR_COUNT) begin
+        flushed != 1 || cancelled != 1 || peak != MSHR_COUNT || prefetch_allocations != 0) begin
         $fatal(1, "Transaction imbalance");
     end
     $display("PASS MSHRs=%0d groups=%0d L1=%0d returned=%0d reads=%0d writes=%0d replies=%0d peak=%0d",
         MSHR_COUNT, groups, accepted, returned, reads, writes, replies, peak);
+    $display("Disabled regression complete");
+    prefetch_tests();
+    if (accepted != returned + flushed || reads + writes != replies + cancelled ||
+        flushed != 1 || cancelled != (MSHR_COUNT == 1 ? 1 : 2)) begin
+        $fatal(1, "Integrated transaction imbalance");
+    end
+    $display("FINAL MSHRs=%0d groups=%0d accepted=%0d returned=%0d allocations=%0d speculative_reads=%0d priority=%0d",
+        MSHR_COUNT, groups, accepted, returned, prefetch_allocations, prefetch_reads, priority_checks);
     $finish;
 end
 endmodule
